@@ -73,6 +73,9 @@ parser.add_argument("--log_dir", type=str, default=None,
                     help="log directory instead of logs/<experiment_name>/<time>_<motion>[_<run_name>]")
 parser.add_argument("--stamp", type=str, default=None,
                     help="time stamp of the log directory name (default: now; the launchers pass theirs)")
+parser.add_argument("--record_failure_envs", type=int, default=0,
+                    help="watch the first N rank-0 envs; save one failed episode in the run directory (0: off)")
+parser.add_argument("--record_failure_min_steps", type=int, default=1, help="skip shorter failures when recording")
 parser.add_argument("--num_envs", type=int, default=None, help="environments per GPU (default: the task's)")
 parser.add_argument("--iterations", type=int, default=None, help="(default: the task's)")
 parser.add_argument("--buffer_steps", type=int, default=1000)
@@ -117,7 +120,7 @@ parser.add_argument("--detach_a_prev", action="store_true",
                     help="in imagination, no policy gradient through the previous action that the policy observes")
 parser.add_argument("--reset_temp", type=float, default=25.0,
                     help="inverse temperature of the return-based reset sampling (paper: 25)")
-parser.add_argument("--motion_exclude", type=str, default="", help="regex; motion files whose name matches are not loaded")
+parser.add_argument("--motion_exclude", type=str, default="", help="regex; exclude matching motion names (internal clip names for packed NPZ)")
 parser.add_argument("--tracking", type=str, default=None, help="old name of --task")
 parser.add_argument("--feet_clearance", type=float, default=None,
                     help="weight of the task's feet_clearance term per metre below its threshold (suggested 10; 0: off)")
@@ -127,7 +130,9 @@ parser.add_argument("--wm_only_iters", type=int, default=500, help="world-model-
 parser.add_argument("--lr_decay_iters", type=int, default=None, help="cosine decay length (default: the task's; 0: --iterations)")
 parser.add_argument("--ckpt_every", type=int, default=None, help="(default: the task's)")
 parser.add_argument("--log_every", type=int, default=50)
-parser.add_argument("--motion_dir", type=str, default=None, help="motion directory or a single CSV/NPZ file (default: the task's)")
+parser.add_argument("--motion_dir", type=str, default=None, help="motion directory, single clip NPZ, packed EVT NPZ, or .txt list of NPZ paths")
+parser.add_argument("--motion_limit_mode", choices=["raw"], default="raw",
+                    help="keep reference joint positions and velocities unchanged, including out-of-limit samples")
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None,
                     help="checkpoint, or a run directory for its last.pt; the run goes on in a new log directory")
@@ -392,6 +397,9 @@ kin, motion, mdp = build_tracking(tracking, dev, args.motion_dir, RANK, WORLD, e
 print(f"[rank {RANK}] motion shard: {len(motion.names)} clips, {motion.num_frames} frames, "
       f"loaded in {time.time() - t_load:.0f} s", flush=True)
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
+if args.iterations > args.wm_only_iters and motion.clip_len.max().item() <= HZ:
+    raise ValueError(f"[rank {RANK}] Policy training needs at least one clip with {HZ + 1} control frames; "
+                     "choose longer motions or reduce --horizon")
 if args.wm_val_steps is None:
     args.wm_val_steps = HZ
 if args.wm_val_every and not 1 <= args.wm_val_steps <= args.buffer_steps:
@@ -1151,14 +1159,18 @@ with launch_simulation(sim_cfg, args):
     set_xi_offset_scale(env.offset_half)
     mdp.set_height_termination_progress(curr.height_termination, start_it)
     buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, xi_dim=dr.xi_dim, contact=args.wm_contact_labels)
+    capture = None
+    if MAIN and args.record_failure_envs > 0:
+        from supermimic.episode_capture import FailureCapture
+        capture = FailureCapture(env, args.record_failure_envs, args.record_failure_min_steps, args.log_dir)
     obs_hist = torch.zeros(args.num_envs, Hh, OBS_DIM, device=dev)
     collect_pitch = torch.zeros(args.num_envs, device=dev)
     collect_imu = sample_imu_bias(args.num_envs) if IMU_BIAS else None
     CLIP = {"sum": torch.zeros(29, device=dev), "n": 0, "worst": "-"}
 
     @torch.no_grad()
-    def collect(n_steps: int, stats: dict):
-        global obs_hist, sim_steps, policy_pitch, imu_bias, collect_imu
+    def collect(n_steps: int, stats: dict, iteration: int):
+        global capture, obs_hist, sim_steps, policy_pitch, imu_bias, collect_imu
         for _ in range(n_steps):
             S = env.state()
             if PITCH_DR:
@@ -1182,6 +1194,8 @@ with launch_simulation(sim_cfg, args):
                 CLIP["sum"] += ((tgt < mdp.kin.q_lo) | (tgt > mdp.kin.q_hi)).float().mean(0)
                 CLIP["n"] += 1
             out = env.step(a, S)
+            if capture is not None and capture.add(out, iteration):
+                capture = None
             buffer.add(out)
             if not (wm.in_norm.frozen and wm.out_norm.frozen):
                 x_in, x_out = wm_norm_inputs(out["s"], out["s1"], out["a"], out["xi"], out["a_prev"])
@@ -1315,7 +1329,7 @@ with launch_simulation(sim_cfg, args):
     mdp.set_penalty_progress(penalty_progress(start_it))
     if MAIN:
         print(f"Collecting {args.warmup_steps} warm-up steps; the first iterations compile kernels with torch.compile...", flush=True)
-    collect(args.warmup_steps, stats)
+    collect(args.warmup_steps, stats, start_it)
     log_f = tb = None
     if MAIN:
         csv_path = os.path.join(args.log_dir, "train_log.csv")
@@ -1378,7 +1392,7 @@ with launch_simulation(sim_cfg, args):
         if prof:
             torch.cuda.synchronize(); tp0 = time.time()
         with torch.profiler.record_function("collect"):
-            collect(n, stats)
+            collect(n, stats, it + 1)
         if prof:
             torch.cuda.synchronize(); tp1 = time.time()
         with torch.profiler.record_function("wm_updates"):

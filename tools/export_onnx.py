@@ -13,20 +13,22 @@ The motion's goal table is baked in, so the graph needs only the robot's observa
 
 Joint order, default pose, action scale, PD gains and the motion length are stored as metadata.
 Usage:
-    python tools/export_onnx.py --ckpt logs/<run>/last.pt --motion /path/to/reference_motion.npz [--out x.onnx]
+    python tools/export_onnx.py --ckpt logs/<run>/last.pt --motion /path/to/reference_motion.npz [--clip NAME] [--out x.onnx]
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--ckpt", required=True)
-ap.add_argument("--motion", required=True, help="the single NPZ motion the policy was trained on")
+ap.add_argument("--motion", required=True, help="single motion NPZ or packed EVT library")
+ap.add_argument("--clip", help="exact clip name to embed from a packed library, e.g. walk1_subject1")
 ap.add_argument("--out", default=None, help="default: <run stamp>_<ckpt>_<motion>.onnx next to the checkpoint")
 ap.add_argument("--robot", choices=["tiangong3"], default="tiangong3")
 args = ap.parse_args()
@@ -67,6 +69,17 @@ class Deploy(nn.Module):
 
 
 def main():
+    if not os.path.exists(args.motion):
+        ap.error(f"--motion path not found: {args.motion}")
+    if os.path.isfile(args.motion) and args.motion.endswith('.npz'):
+        with np.load(args.motion, allow_pickle=False) as data:
+            if {'names', 'starts', 'lengths'} <= set(data.files) and 'joint_pos' not in data.files:
+                names = data['names'].tolist()
+                if (args.clip is None and len(names) != 1) or (args.clip is not None and args.clip not in names):
+                    choices = ', '.join(names[:40]) + (', ...' if len(names) > 40 else '')
+                    ap.error(f"Select one of {len(names)} motions with --clip NAME. Available: {choices}")
+    # Filter before loading frames and building FK tables; --clip is a literal name, not a regex.
+    exclude = rf'\A(?!{re.escape(args.clip)}\Z)' if args.clip is not None else None
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     a_ = ck["args"]
     if a_.get("robot", "tiangong3") != args.robot:
@@ -75,9 +88,9 @@ def main():
         from supermimic.tiangong3 import set_dynamics
         set_dynamics(a_.get("dynamics", "identified"), a_.get("datasheet_armature", False), a_.get("ankle_effort"), a_.get("leg_effort_caps"),
                      a_.get("ankle_pd"))
-    kin, motion, mdp = build_tracking(tracking_from_args(a_), "cpu", args.motion)
+    kin, motion, mdp = build_tracking(tracking_from_args(a_), "cpu", args.motion, exclude=exclude)
     if len(motion.names) != 1:
-        raise ValueError(f"--motion must be one motion file, got {len(motion.names)}")
+        ap.error(f"Expected one motion, got {len(motion.names)}. Use --clip NAME to select one unique clip.")
     K, H, stride = a_["goal_frames"], a_["hist"], a_.get("goal_stride", 1)
     pi = Policy(OBS_DIM, motion.policy_goal_dim(K), hist=H, soft_clip_actions=a_.get("act_soft_clip", False), vel_est=a_.get("vel_est", False),
                 bias_est=a_.get("bias_est", False))
@@ -94,6 +107,8 @@ def main():
     stamp = a_.get("stamp") or os.path.basename(os.path.dirname(os.path.abspath(args.ckpt)))[:19]
     ckpt_dir, ckpt_name = os.path.split(os.path.splitext(args.ckpt)[0])
     motion_name = os.path.splitext(os.path.basename(args.motion))[0]
+    if args.clip is not None:
+        motion_name += '_' + os.path.basename(args.clip)
     out = args.out or os.path.join(ckpt_dir, f"{stamp}_{ckpt_name}_{motion_name}.onnx")
     obs = torch.zeros(1, H * OBS_DIM)
     ts = torch.zeros(1, 1)

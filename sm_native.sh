@@ -23,7 +23,7 @@
 #
 # Common `train.py` Options (forwarded after launcher options; run `python supermimic/train.py --help` for all):
 #   --task NAME               Task config in supermimic/train_cfg.py (default: tiangong3_tracking)
-#   --motion_dir PATH         Motion directory or single .npz file (default: data/motions)
+#   --motion_dir PATH         Motion directory, single clip or packed EVT .npz, or .txt list (default: data/motions)
 #   --num_envs N              Parallel environments per GPU (default: 8192; lower to 2048/4096 if VRAM limited)
 #   --iterations N            Total training iterations (default: 1050000)
 #   --ckpt_every N            Save checkpoint every N iterations (default: 2000)
@@ -121,7 +121,10 @@ cmd_train() {
         tmux has-session -t "=sm-$stamp" 2>/dev/null || break
         sleep 1
     done
-    tmux new-session -d -s "sm-$stamp" -x 200 -y 50 "$(printf '%q ' env SM_PYTHON="$PY" SUPERMIMIC_TIANGONG3_EXPANDED_HAND_HULL="${SUPERMIMIC_TIANGONG3_EXPANDED_HAND_HULL:-}" SM_LOAD_WORKERS="${SM_LOAD_WORKERS:-}" SM_REF_MOTION_GPU_GB="${SM_REF_MOTION_GPU_GB:-}" "$SELF" _train "$stamp" "${fwd[@]}")"
+    tmux new-session -d -s "sm-$stamp" -x 200 -y 50 "$(printf '%q ' env SM_PYTHON="$PY" \
+        SUPERMIMIC_TIANGONG3_EXPANDED_HAND_HULL="${SUPERMIMIC_TIANGONG3_EXPANDED_HAND_HULL:-}" \
+        SM_LOAD_WORKERS="${SM_LOAD_WORKERS:-}" SM_REF_MOTION_GPU_GB="${SM_REF_MOTION_GPU_GB:-}" \
+        SM_REF_BODY_TABLE_GB="${SM_REF_BODY_TABLE_GB:-}" "$SELF" _train "$stamp" "${fwd[@]}")"
     if [ $detach = 1 ] || ! [ -t 1 ]; then
         echo "Started tmux session sm-$stamp. ./sm_native.sh logs $stamp | attach $stamp | stop $stamp"
         return

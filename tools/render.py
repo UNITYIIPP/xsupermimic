@@ -21,7 +21,7 @@ if ROBOT != "tiangong3":
 MJCF = os.path.join(ROOT, "data", "tiangong3_generated_v3", "tiangong3.xml")
 
 
-def two_robot_xml(collision_mesh: bool = False) -> str:
+def two_robot_xml(collision_mesh: bool = False, *, include_ghost: bool = True) -> str:
     xml = open(MJCF).read()
     if not collision_mesh:
         xml = xml.replace("meshes_convex/", "meshes/")
@@ -39,7 +39,7 @@ def two_robot_xml(collision_mesh: bool = False) -> str:
     <light pos="0 0 6" dir="0 0 -1" directional="true" diffuse="0.8 0.8 0.8"/>
     <geom name="floor" type="plane" size="0 0 0.05" material="grid" contype="0" conaffinity="0"/>
     """
-    xml = xml.replace("</worldbody>", ghost + scene + "</worldbody>")
+    xml = xml.replace("</worldbody>", (ghost if include_ghost else "") + scene + "</worldbody>")
     assets = """
     <texture name="grid" type="2d" builtin="checker" rgb1="0.92 0.93 0.94" rgb2="0.80 0.82 0.85" width="512" height="512"/>
     <material name="grid" texture="grid" texrepeat="8 8" reflectance="0.1"/>

@@ -60,7 +60,7 @@ A demo motion clip is included at `data/motions/new_island_k_end4412_slow0p8.npz
 | Option | Default | Description |
 |---|---|---|
 | `--task NAME` | `tiangong3_tracking` | Task preset in `supermimic/train_cfg.py` |
-| `--motion_dir PATH` | `data/motions` | Motion directory (recursive) or single `.npz` clip |
+| `--motion_dir PATH` | `data/motions` | Motion directory, `.txt` manifest, single clip or packed AllMimic `.npz` |
 | `--num_envs N` | `8192` | Environments **per GPU** (lower to `2048`/`4096` for smaller GPUs) |
 | `--iterations N` | `1050000` | Total training iterations |
 | `--ckpt_every N` | `2000` | Checkpoint save interval |
@@ -85,6 +85,16 @@ A demo motion clip is included at `data/motions/new_island_k_end4412_slow0p8.npz
 
 </details>
 
+#### Capture one failed training episode
+
+Append `--record_failure_envs 256 --record_failure_min_steps 1` to a new or resumed training command. This opt-in recorder watches the first 256 environments on rank 0 (~35 MiB at 500 steps) until one fails after at least the specified number of steps. Timeouts, XY cuts and clip ends are not failures. Once `[capture]` prints the path, render it offline in another terminal:
+
+```bash
+MUJOCO_GL=egl python tools/render_failure.py path/to/run/failure_episode.npz
+```
+
+The Chinese overlay requires Noto Sans CJK and ffmpeg. The MP4 (default 2× slow motion, `--slow 1` for real time), CSV, reset PNG and terminal PNG include the first pre-action state and the terminal state before auto-reset. Views follow each pelvis in XY independently. Signed sole clearance (mm) uses the lowest point of each foot's four collision cylinders relative to z=0. Negative means penetration, not contact force. CSV `height` and `feet_z` are tracking errors in metres, not sole clearances.
+
 ### 3. Sim2Sim Verification & Rendering
 
 A pretrained 50k-iteration checkpoint (`logs/tiangong3_tracking/pretrained/ckpt_050000.pt`) is included so you can run Sim2Sim verification, rendering, and ONNX export right away:
@@ -92,7 +102,7 @@ A pretrained 50k-iteration checkpoint (`logs/tiangong3_tracking/pretrained/ckpt_
 ```bash
 # Sim2Sim verification in standalone CPU MuJoCo (1 kHz explicit PD) and record trajectories
 python tools/sim2sim_mujoco.py \
-  --ckpt logs/tiangong3_tracking/pretrained/ckpt_050000.pt \
+  --ckpt logs/tiangong3_tracking/2026-12-21_18-58-42_data__motions/ckpt_008000.pt \
   --motion_dir data/motions/new_island_k_end4412_slow0p8.npz \
   --record sim2sim_traj.npz
 
@@ -102,11 +112,16 @@ MUJOCO_GL=egl python tools/render.py sim2sim_traj.npz sim2sim_demo.mp4
 
 ### 4. Export ONNX
 
+Each ONNX embeds one reference motion. For a packed NPZ, choose an exact name from its `names` array with `--clip`. Omit `--clip` for a single-motion NPZ.
+
 ```bash
-CUDA_VISIBLE_DEVICES="" python tools/export_onnx.py \
-  --ckpt logs/tiangong3_tracking/pretrained/ckpt_050000.pt \
-  --motion data/motions/new_island_k_end4412_slow0p8.npz \
-  --out exported_policy.onnx
+RUN=logs/tiangong3_tracking/2026-12-22_11-17-04_data__tiangong3_lafan40_50hz_raw_lafan40_raw_8192
+CLIP=walk1_subject1
+python tools/export_onnx.py \
+  --ckpt "$RUN/ckpt_070000.pt" \
+  --motion data/tiangong3_lafan40_50hz_raw.npz \
+  --clip "$CLIP" \
+  --out "$RUN/exported_policy_070000_${CLIP}.onnx"
 ```
 
 ---
@@ -137,7 +152,23 @@ sm_native.sh          # Single/multi-GPU launcher
 
 ## Motion Data Format (`.npz`)
 
-50 Hz motion clips with the following keys:
+### Packed AllMimic EVT libraries (50 Hz)
+
+Pass the archive itself, not its parent directory. Single-clip NPZs, directories and TXT manifests still use the original loader.
+
+```bash
+./sm_native.sh train --gpu 0,1,2,3 -d --num_envs 4096 \
+  --motion_dir /path/to/motions_seed_dex_all_filter_evt2_feasible_lafan40.npz \
+  --motion_limit_mode raw
+```
+
+- Required: `robot='evt'`, `fps=50`, `joint_names`, `names`, `starts`, `lengths`, `qpos[N,36]` and `qvel[N,35]`. Pelvis quaternions are `wxyz`; both root velocities are in world coordinates.
+- `--motion_exclude` matches internal clip names before sharding by `rank::world_size`. If fewer clips remain than ranks, each rank loads all remaining clips.
+- Store large arrays uncompressed (`np.savez`) for memory-mapped block reads. The default and only reference mode, `raw`, preserves joint positions and velocities without limit-based filtering or clipping. Simulator limits and reward penalties are unchanged.
+
+### Single full-body clips
+
+Clips are resampled to 50 Hz using the recorded `fps`:
 
 | Key | Shape | Description |
 |---|---|---|

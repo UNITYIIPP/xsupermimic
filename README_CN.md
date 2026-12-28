@@ -60,7 +60,7 @@ conda activate supermimic
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--task NAME` | `tiangong3_tracking` | 指定 `supermimic/train_cfg.py` 中的任务配置 |
-| `--motion_dir PATH` | `data/motions` | 动作库目录（支持递归扫描）或单个 `.npz` 动作文件 |
+| `--motion_dir PATH` | `data/motions` | 动作目录、`.txt` 清单、单动作 `.npz` 或 AllMimic 合集 `.npz` |
 | `--num_envs N` | `8192` | **单卡**并行环境数（显存不足时可调为 `2048` / `4096`） |
 | `--iterations N` | `1050000` | 总训练迭代次数 |
 | `--ckpt_every N` | `2000` | 每隔 N 轮保存一次 checkpoint |
@@ -85,6 +85,16 @@ conda activate supermimic
 
 </details>
 
+#### 录制训练中从初始化到失败的一个回合
+
+在新启动或恢复的训练命令后追加 `--record_failure_envs 256 --record_failure_min_steps 1`。默认不录制；启用后在 rank 0 监看前 256 个环境，保存首个满足最短步数的失败回合（不含超时、片段结束或 XY 截断），随后释放轨迹缓冲区。500 步时每 256 个环境约需 35 MiB 额外显存。看到 `[capture]` 后，在另一个终端离线渲染，无需停止训练：
+
+```bash
+MUJOCO_GL=egl python tools/render_failure.py path/to/run/failure_episode.npz
+```
+
+将示例路径换成 `[capture]` 输出的路径。生成同名 MP4、逐帧 CSV、`.reset.png` 和 `.end.png`，默认两倍慢放（`--slow 1` 为原速）。需要 ffmpeg 和 Noto Sans CJK 字体。两个视角分别跟随骨盆 XY。脚底高度是各脚 4 个接地圆柱最低点相对 z=0 的有符号距离：正值离地，负值穿地，不是接触力。CSV 的脚底距离为 mm；`height` 和 `feet_z` 是终止判断使用的骨盆和脚踝跟踪误差，单位 m。第 0 行是首次施加动作前的状态，最后一行是自动重置前的终止状态。
+
 ### 3. Sim2Sim 验证与渲染
 
 仓库内置 50k 轮预训练权重（`logs/tiangong3_tracking/pretrained/ckpt_050000.pt`），无需重新训练即可直接体验 Sim2Sim 验证、视频渲染与 ONNX 导出：
@@ -106,7 +116,7 @@ MUJOCO_GL=egl python tools/render.py sim2sim_traj.npz sim2sim_demo.mp4
 CUDA_VISIBLE_DEVICES="" python tools/export_onnx.py \
   --ckpt logs/tiangong3_tracking/pretrained/ckpt_050000.pt \
   --motion data/motions/new_island_k_end4412_slow0p8.npz \
-  --out exported_policy.onnx
+  --out logs/tiangong3_tracking/pretrained/exported_policy.onnx
 ```
 
 ---
@@ -137,7 +147,23 @@ sm_native.sh          # 单卡/多卡训练启动脚本
 
 ## 动作数据格式（`.npz`）
 
-50 Hz 采样，包含以下字段：
+### AllMimic EVT 多动作合集（50 Hz）
+
+直接将 `--motion_dir` 指向合集文件，不需要拆分，也不要传入它的父目录。原有的单动作 NPZ、目录和 TXT 清单仍按原逻辑加载。
+
+```bash
+./sm_native.sh train --gpu 0,1,2,3 -d --num_envs 4096 \
+  --motion_dir /path/to/motions_seed_dex_all_filter_evt2_feasible_lafan40.npz \
+  --motion_limit_mode raw
+```
+
+- 合集需包含 `robot='evt'`、`fps=50`、`joint_names`、`names`、`starts`、`lengths`、`qpos[N,36]` 和 `qvel[N,35]`。根节点为 pelvis，四元数为 `wxyz`，线速度和角速度均在世界坐标系下。
+- `--motion_exclude` 正则先匹配合集内的动作名称，然后按 `rank::world_size` 分片。剩余动作数少于卡数时，每卡加载全部剩余动作。
+- 大数组使用 `np.savez` 无压缩存储以支持内存映射与分块加载。`raw` 是默认且唯一的参考数据模式：不裁剪关节位置或速度，不因超限过滤动作。仿真器限位和奖励惩罚保持不变。
+
+### 单动作全身格式
+
+加载时按 `fps` 重采样到 50 Hz，包含以下字段：
 
 | 字段 | 形状 | 说明 |
 |---|---|---|
